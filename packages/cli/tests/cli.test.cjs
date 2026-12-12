@@ -62,6 +62,22 @@ test('check resolves includes relative to the root file', async t => {
 	assert.deepEqual(JSON.parse(result.stdout)[0].diagnostics, []);
 });
 
+test('preprocess resolves includes beside a POSIX root with a literal backslash', { skip: process.platform === 'win32' }, async t => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lsl-cli-test-'));
+	t.after(() => fs.rm(dir, { recursive: true, force: true }));
+	const root = path.join(dir, 'with\\backslash');
+	const other = path.join(dir, 'with', 'backslash');
+	await fs.mkdir(root);
+	await fs.mkdir(other, { recursive: true });
+	const file = path.join(root, 'script.lsl');
+	await fs.writeFile(file, '#include "constants.lslh"\n');
+	await fs.writeFile(path.join(root, 'constants.lslh'), 'integer localInclude = 1;');
+	await fs.writeFile(path.join(other, 'constants.lslh'), 'integer otherInclude = 2;');
+	const result = run('preprocess', file);
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+	assert.match(result.stdout, /\blocalInclude\b/);
+});
+
 test('check analyzes references inside root event bodies', async t => {
 	const file = await fixture(t, 'default { state_entry() { missingFunction(); } }');
 	const result = run('check', '--json', file);
