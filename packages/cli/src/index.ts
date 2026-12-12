@@ -612,9 +612,11 @@ async function readAndPreprocessFile(file: string, opts: CliOptions) {
 	const filePath = path.resolve(file);
 	const text = await fs.readFile(filePath, 'utf8');
 	const doc = TextDocument.create(filePathToUri(filePath), 'lsl', 1, text);
+	// Match the analyzer's Windows path while preserving literal backslashes on POSIX.
+	const fromPath = process.platform === 'win32' ? (fileUriToPath(doc.uri) ?? filePath) : filePath;
 	const full = preprocessForAst(text, {
 		includePaths: [...opts.includePaths],
-		fromPath: filePath,
+		fromPath,
 		defines: { ...opts.defines },
 		dynamicMacros: opts.dynamicMacros,
 		extensions: opts.extensions,
