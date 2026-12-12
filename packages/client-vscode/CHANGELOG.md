@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## 0.1.24
+
+- Fixed a false duplicate-state error in the Windows CLI and restored root-file diagnostics when drive-letter casing differs. ([#8](https://github.com/Sekkmer/lsl-lsp/pull/8))
+- Added Windows CLI regression tests to GitHub Actions alongside the Ubuntu suite.
+- Automated publication of the verified VS Code extension to the Marketplace.
+
 ## 0.1.23
 
 - Fixed standalone simulator initialization to retain decoded JSON sentinels and compound runtime constants when applying partial definition maps, while preserving explicit overrides.
