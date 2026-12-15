@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## 0.1.25
+
+- Improved the LSL optimizer to reuse stable list lengths in loops, avoid repeated casts and string operations, and remove redundant local copies and jumps after inlining.
+- Updated the CLI to report estimated free Mono memory at startup separately from free memory after any declared runtime reserve. Both estimates are available in text and JSON output.
+- Fixed false constant-condition warnings when a loop inside a nested block updates an outer variable.
+
 ## 0.1.24
 
 - Fixed a false duplicate-state error in the Windows CLI and restored root-file diagnostics when drive-letter casing differs. ([#8](https://github.com/Sekkmer/lsl-lsp/pull/8))
