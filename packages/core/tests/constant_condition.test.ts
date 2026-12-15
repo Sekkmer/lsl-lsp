@@ -51,6 +51,28 @@ describe('constant condition diagnostics', () => {
 		expect(codes).not.toContain(LSL_DIAGCODES.ALWAYS_FALSE_CONDITION);
 	});
 
+	it('forgets a scan result written by a loop inside a nested scope', async () => {
+		const defs = await loadTestDefs();
+		const code = `default {
+			listen(integer c, string name, key id, string text) {
+				list entries = llParseString2List(text, [":"], []);
+				integer found = -1;
+				integer i;
+				{
+					integer length = llGetListLength(entries);
+					for (i = 0; i < length; ++i) {
+						if (llList2String(entries, i) == name) found = i;
+					}
+				}
+				if (found == -1) llOwnerSay("Missing");
+			}
+		}`;
+		const { analysis } = runPipeline(docFrom(code, 'file:///nested-loop.lsl'), defs);
+		const codes = analysis.diagnostics.map(d => d.code);
+		expect(codes).not.toContain(LSL_DIAGCODES.ALWAYS_TRUE_CONDITION);
+		expect(codes).not.toContain(LSL_DIAGCODES.ALWAYS_FALSE_CONDITION);
+	});
+
 	it('folds deterministic built-in calls in conditions', async () => {
 		const defs = await loadTestDefs();
 		const code = `

@@ -237,6 +237,7 @@ function cliOptimizeOptions(defs: Defs, opts: CliOptions): OptimizeOptions {
 		builtinConstants: builtinConstantValuesFromDefs(defs),
 		builtinFunctionReturnTypes: builtinReturnTypes(defs),
 		dynamicMacros: opts.dynamicMacros,
+		cacheLoopBounds: true,
 		bitwiseBooleanOps: true,
 		dropDefaultInitializers: true,
 		inlineConstantGlobals: true,
@@ -336,9 +337,10 @@ async function runMeasure(opts: CliOptions, defs: Defs): Promise<number> {
 function measureDelta(
 	base: ReturnType<typeof measureAst>,
 	optimized: ReturnType<typeof measureAst>,
-): object {
+) {
 	return {
 		estimatedMonoUsedMemory: optimized.estimatedMonoUsedMemory - base.estimatedMonoUsedMemory,
+		estimatedMonoStartupFreeMemory: optimized.estimatedMonoStartupFreeMemory - base.estimatedMonoStartupFreeMemory,
 		estimatedMonoFreeMemory: optimized.estimatedMonoFreeMemory - base.estimatedMonoFreeMemory,
 		maxStaticUserCallDepth: optimized.callGraph.maxStaticUserCallDepth - base.callGraph.maxStaticUserCallDepth,
 		compactCharacters: optimized.compactCharacters - base.compactCharacters,
@@ -353,7 +355,7 @@ function measureToJson(item: {
 		passes: number;
 		changed: boolean;
 		measure: ReturnType<typeof measureAst> | null;
-		delta: object | null;
+		delta: ReturnType<typeof measureDelta> | null;
 	} | null;
 }): object {
 	return {
@@ -372,7 +374,7 @@ function printMeasure(item: {
 		passes: number;
 		changed: boolean;
 		measure: ReturnType<typeof measureAst> | null;
-		delta: object | null;
+		delta: ReturnType<typeof measureDelta> | null;
 	} | null;
 }): void {
 	process.stdout.write(`${item.result.filePath}\n`);
@@ -381,10 +383,10 @@ function printMeasure(item: {
 		if (!item.optimized.measure || !item.optimized.delta) {
 			process.stdout.write(`  optimized: skipped; optimizer did not reach a stable output in ${item.optimized.passes} pass(es)\n`);
 		} else {
-			const delta = item.optimized.delta as { estimatedMonoUsedMemory: number; estimatedMonoFreeMemory: number; maxStaticUserCallDepth: number; compactCharacters: number };
+			const delta = item.optimized.delta;
 			printMeasureBlock('  optimized', item.optimized.measure);
 			process.stdout.write(
-				`  delta: used ${signed(delta.estimatedMonoUsedMemory)}, free ${signed(delta.estimatedMonoFreeMemory)}, call depth ${signed(delta.maxStaticUserCallDepth)}, compact chars ${signed(delta.compactCharacters)}\n`,
+				`  delta: startup free ${signed(delta.estimatedMonoStartupFreeMemory)}, used ${signed(delta.estimatedMonoUsedMemory)}, free after declared reserve ${signed(delta.estimatedMonoFreeMemory)}, call depth ${signed(delta.maxStaticUserCallDepth)}, compact chars ${signed(delta.compactCharacters)}\n`,
 			);
 		}
 	}
@@ -393,7 +395,7 @@ function printMeasure(item: {
 
 function printMeasureBlock(label: string, measure: ReturnType<typeof measureAst>): void {
 	process.stdout.write(
-		`${label}: estimated used ${measure.estimatedMonoUsedMemory}, free ${measure.estimatedMonoFreeMemory}, reserve ${measure.runtimeReserveBytes}, compact chars ${measure.compactCharacters}\n`,
+		`${label}: estimated startup free ${measure.estimatedMonoStartupFreeMemory}, free after declared reserve ${measure.estimatedMonoFreeMemory}, used including reserve ${measure.estimatedMonoUsedMemory}, reserve ${measure.runtimeReserveBytes}, compact chars ${measure.compactCharacters}\n`,
 	);
 	process.stdout.write(
 		`${label} counts: globals=${measure.counts.globals} functions=${measure.counts.functions} states=${measure.counts.states} events=${measure.counts.events} statements=${measure.counts.statements} expressions=${measure.counts.expressions} calls=${measure.counts.calls} lists=${measure.counts.listLiterals} listCasts=${measure.counts.listCasts}\n`,

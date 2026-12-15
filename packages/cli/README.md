@@ -36,7 +36,7 @@ lsl-lsp optimize --write script.lsl
 | `format <file...>` | Formatted source, or a write/check result |
 | `preprocess <file...>` | Source with includes and macros expanded |
 | `optimize <file...>` | Optimized standard LSL, or a write/check result |
-| `measure <file...>` | Static Mono memory estimate and user-function call graph |
+| `measure <file...>` | Estimated Mono startup memory, free memory after any declared reserve, and user-function call graph |
 | `symbols <file...>` | Document symbols |
 | `definition <file> <line> <column>` | Definition location |
 | `hover <file> <line> <column>` | Symbol documentation |

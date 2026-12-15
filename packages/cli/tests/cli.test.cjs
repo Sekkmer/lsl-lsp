@@ -19,6 +19,22 @@ function run(...args) {
 	return spawnSync(process.execPath, [path.join(__dirname, '../out/lsl-lsp.cjs'), ...args], { encoding: 'utf8' });
 }
 
+test('measure reports startup and reserved free memory for both versions', async t => {
+	const file = await fixture(t, '// lsl-memory-reserve: 8192 bytes\ndefault { timer() { llOwnerSay((string)(1+2)); } }');
+	const result = run('measure', '--compare-optimized', '--json', file);
+	assert.equal(result.status, 0, result.stderr);
+	const [{ measure, optimized }] = JSON.parse(result.stdout);
+	for (const version of [measure, optimized.measure]) {
+		assert.equal(version.estimatedMonoStartupFreeMemory, version.estimatedMonoFreeMemory + 8192);
+		assert.equal(version.estimatedMonoUsedMemory + version.estimatedMonoFreeMemory, version.monoMemoryLimit);
+	}
+	assert.equal(optimized.delta.estimatedMonoStartupFreeMemory,
+		optimized.measure.estimatedMonoStartupFreeMemory - measure.estimatedMonoStartupFreeMemory);
+	const plain = run('measure', file);
+	assert.equal(plain.status, 0, plain.stderr);
+	assert.match(plain.stdout, /estimated startup free \d+, free after declared reserve \d+/);
+});
+
 test('optimize --write rejects parser recovery and preserves every input in a batch', async t => {
 	const valid = 'default { state_entry() { llOwnerSay("ok"); } }\n';
 	const broken = 'default { state_entry() { llOwnerSay("broken"; } }\n';

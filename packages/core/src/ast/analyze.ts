@@ -267,11 +267,14 @@ export function analyzeAst(doc: TextDocument, script: Script, defs: Defs, pre: P
 		evalExpr(expr, env, ANALYSIS_EVAL_OPTIONS);
 	function visitWithRestoredValueEnv(fn: () => void) {
 		const index = valueEnvStack.length - 1;
-		const snapshot = currentValueEnv().clone();
+		const original = currentValueEnv();
+		// Isolate speculative writes without detaching the active scope from
+		// its enclosing environments when the visit finishes.
+		if (index >= 0) valueEnvStack[index] = original.clone();
 		try {
 			fn();
 		} finally {
-			if (index >= 0) valueEnvStack[index] = snapshot;
+			if (index >= 0) valueEnvStack[index] = original;
 		}
 	}
 

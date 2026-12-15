@@ -77,6 +77,7 @@ describe('AST measure', () => {
 			.toBe(8192);
 		expect(reserved.estimatedMonoFreeMemory)
 			.toBe(plain.estimatedMonoFreeMemory - 8192);
+		expect(reserved.estimatedMonoStartupFreeMemory).toBe(plain.estimatedMonoFreeMemory);
 		expect(reserved.notes.some(note => note.includes('runtime growth')))
 			.toBe(true);
 	});

@@ -16,6 +16,7 @@ export interface OptimizeOptions {
 	builtinConstants?: ReadonlyMap<string, Value>;
 	builtinFunctionReturnTypes?: ReadonlyMap<string, SimpleType>;
 	dynamicMacros?: DynamicMacros;
+	cacheLoopBounds?: boolean;
 	constantFold?: boolean;
 	dropDefaultInitializers?: boolean;
 	dropNoOpCasts?: boolean;
@@ -41,6 +42,7 @@ export interface OptimizeResult {
 type ResolvedOptimizeOptions = Required<Omit<OptimizeOptions, 'builtinConstants' | 'builtinFunctionReturnTypes' | 'dynamicMacros' | 'shrinkNameOptions'>> & Pick<OptimizeOptions, 'builtinConstants' | 'builtinFunctionReturnTypes' | 'dynamicMacros' | 'shrinkNameOptions'>;
 
 const DEFAULT_OPTIONS: Required<Omit<OptimizeOptions, 'builtinConstants' | 'builtinFunctionReturnTypes' | 'dynamicMacros' | 'shrinkNameOptions'>> = {
+	cacheLoopBounds: false,
 	constantFold: true,
 	dropDefaultInitializers: false,
 	dropNoOpCasts: true,
@@ -121,7 +123,7 @@ function optimizeGlobal(global: GlobalVar, opts: ResolvedOptimizeOptions, global
 }
 
 function optimizeFunction(fn: FnNode, opts: ResolvedOptimizeOptions, globalTypes: ReadonlyMap<string, SimpleType>, functionReturnTypes: ReadonlyMap<string, SimpleType>, constantEnv: Env): FnNode {
-	const scope = new TypeScope(undefined, globalTypes).child();
+	const scope = new TypeScope(undefined, globalTypes, countJumpTargets(fn.body)).child();
 	for (const [name, type] of fn.parameters) scope.set(name, type);
 	return {
 		...fn,
@@ -137,7 +139,7 @@ function optimizeState(state: State, opts: ResolvedOptimizeOptions, globalTypes:
 }
 
 function optimizeEvent(event: Event, opts: ResolvedOptimizeOptions, globalTypes: ReadonlyMap<string, SimpleType>, functionReturnTypes: ReadonlyMap<string, SimpleType>, constantEnv: Env): Event {
-	const scope = new TypeScope(undefined, globalTypes).child();
+	const scope = new TypeScope(undefined, globalTypes, countJumpTargets(event.body)).child();
 	for (const [name, type] of event.parameters) scope.set(name, type);
 	return {
 		...event,
@@ -171,6 +173,12 @@ function optimizeStmt(stmt: Stmt, opts: ResolvedOptimizeOptions, scope: TypeScop
 			return { ...stmt, expression: stmt.expression ? optimizeExpr(stmt.expression, opts, scope, functionReturnTypes, constantEnv) : undefined };
 		case 'IfStmt': {
 			const condition = optimizeCondition(stmt.condition, opts, scope, functionReturnTypes, constantEnv);
+			const emptyCheck = stringEmptyComparison(condition);
+			if (opts.constantFold && emptyCheck && scope.stringFacts.get(emptyCheck.name)?.nonEmpty
+				&& !stmtContainsLabel(stmt.then) && (!stmt.else || !stmtContainsLabel(stmt.else))) {
+				const reachable = emptyCheck.equal ? stmt.else : stmt.then;
+				return reachable ? optimizeStmt(reachable, opts, scope.child(), functionReturnTypes, constantEnv) : { ...stmt, kind: 'EmptyStmt' };
+			}
 			const thenStmt = optimizeStmt(stmt.then, opts, scope.child(), functionReturnTypes, constantEnv);
 			const elseStmt = stmt.else ? optimizeStmt(stmt.else, opts, scope.child(), functionReturnTypes, constantEnv) : undefined;
 			const truth = constantTruth(condition, constantEnv);
@@ -181,18 +189,22 @@ function optimizeStmt(stmt: Stmt, opts: ResolvedOptimizeOptions, scope: TypeScop
 			}
 			return { ...stmt, condition, then: thenStmt, else: elseStmt };
 		}
-		case 'WhileStmt':
-			return { ...stmt, condition: optimizeCondition(stmt.condition, opts, scope, functionReturnTypes, constantEnv), body: optimizeStmt(stmt.body, opts, scope.child(), functionReturnTypes, constantEnv) };
+		case 'WhileStmt': {
+			const loop = { ...stmt, condition: optimizeCondition(stmt.condition, opts, scope, functionReturnTypes, constantEnv), body: optimizeStmt(stmt.body, opts, scope.child(), functionReturnTypes, constantEnv) };
+			return opts.cacheLoopBounds ? cacheLoopListLength(loop, scope, constantEnv) : loop;
+		}
 		case 'DoWhileStmt':
 			return { ...stmt, body: optimizeStmt(stmt.body, opts, scope.child(), functionReturnTypes, constantEnv), condition: optimizeCondition(stmt.condition, opts, scope, functionReturnTypes, constantEnv) };
-		case 'ForStmt':
-			return {
+		case 'ForStmt': {
+			const loop = {
 				...stmt,
 				init: stmt.init ? optimizeExpr(stmt.init, opts, scope, functionReturnTypes, constantEnv) : undefined,
 				condition: stmt.condition ? optimizeCondition(stmt.condition, opts, scope, functionReturnTypes, constantEnv) : undefined,
 				update: stmt.update ? optimizeStatementExpr(optimizeExpr(stmt.update, opts, scope, functionReturnTypes, constantEnv), opts, scope, functionReturnTypes) : undefined,
 				body: optimizeStmt(stmt.body, opts, scope.child(), functionReturnTypes, constantEnv),
 			};
+			return opts.cacheLoopBounds ? cacheLoopListLength(loop, scope, constantEnv) : loop;
+		}
 		case 'BlockStmt':
 			return { ...stmt, statements: optimizeBlockStatements(stmt.statements, opts, scope.child(), functionReturnTypes, constantEnv) };
 		case 'JumpStmt':
@@ -213,7 +225,251 @@ function optimizeStatementExpr(expr: Expr, opts: ResolvedOptimizeOptions, scope:
 }
 
 function optimizeBlockStatements(statements: Stmt[], opts: ResolvedOptimizeOptions, scope: TypeScope, functionReturnTypes: ReadonlyMap<string, SimpleType>, constantEnv: Env): Stmt[] {
-	return statements.map(child => optimizeStmt(child, opts, scope, functionReturnTypes, constantEnv)).filter(child => child.kind !== 'EmptyStmt');
+	const optimized: Stmt[] = [];
+	const localCopies = new Map<string, LocalValueFact>();
+	for (const child of statements) {
+		const hasLabel = (localCopies.size > 0 || scope.stringFacts.size > 0) && stmtContainsLabel(child);
+		if (localCopies.size || scope.stringFacts.size) {
+			const written = collectWrittenNamesInStmt(child);
+			if (hasLabel) localCopies.clear();
+			else invalidateLocalValueFacts(localCopies, written);
+			// A jump into a loop can reach its next iteration without passing
+			// the guards that established the facts before the loop.
+			if (child.kind === 'LabelStmt' || (hasLabel && hasIncomingJump(child, scope.jumpCounts))) scope.stringFacts.clear();
+			else for (const name of written) scope.stringFacts.delete(name);
+		}
+		const next = optimizeStmt(replaceLocalValueFactsInStmt(child, localCopies), opts, scope, functionReturnTypes, constantEnv);
+		if (opts.constantFold) {
+			// A jump into a nested label can bypass earlier facts. A terminal arm
+			// can only return or leave by another jump, whose target clears facts.
+			if (scope.stringFacts.size && hasLabel
+				&& !(child.kind === 'IfStmt' && !child.else && isTerminalStmt(child.then))) scope.stringFacts.clear();
+			recordStringFacts(next, scope);
+			// A user function can mutate globals, but it cannot write a caller's local.
+			if (next.kind === 'VarDecl' && next.initializer?.kind === 'Identifier') {
+				const source = next.initializer.name;
+				if (source !== next.name && scope.isLocal(source) && scope.view().get(source) === next.varType) {
+					localCopies.set(next.name, { expr: next.initializer, dependencies: new Set([source]) });
+				}
+			}
+		}
+		if (next.kind !== 'EmptyStmt' && !mergeLocalInitializer(optimized, next)) optimized.push(next);
+	}
+	moveBareDeclarationsPastGuards(optimized);
+	return optimized;
+}
+
+function moveBareDeclarationsPastGuards(statements: Stmt[]): void {
+	for (let index = 1; index < statements.length; index++) {
+		const guard = statements[index]!;
+		if (!isEarlyExitGuard(guard)) continue;
+		let first = index;
+		while (first > 0) {
+			const declaration = statements[first - 1]!;
+			if (declaration.kind !== 'VarDecl' || declaration.initializer
+				|| countVariableRefsInStmt(guard, declaration.name) > 0) break;
+			first--;
+		}
+		if (first < index) {
+			statements.splice(index, 1);
+			statements.splice(first, 0, guard);
+		}
+	}
+}
+
+function isEarlyExitGuard(stmt: Stmt): boolean {
+	return stmt.kind === 'IfStmt' && !stmt.else && isTerminalStmt(stmt.then) && !stmtContainsLabelOrJump(stmt.then);
+}
+
+function mergeLocalInitializer(statements: Stmt[], stmt: Stmt): boolean {
+	if (stmt.kind !== 'ExprStmt') return false;
+	const assignment = simpleIdentifierAssignment(stmt.expression);
+	if (!assignment) return false;
+	if (mergeStringNormalization(statements, assignment)) return true;
+	let afterGuard = false;
+	let dependsOnLaterLocal = false;
+	for (let index = statements.length - 1; index >= 0; index--) {
+		const preceding = statements[index]!;
+		if (isEarlyExitGuard(preceding)) {
+			if (countVariableRefsInStmt(preceding, assignment.name) > 0) break;
+			afterGuard = true;
+			continue;
+		}
+		if (preceding.kind !== 'VarDecl' || preceding.initializer) break;
+		if (preceding.name !== assignment.name) {
+			dependsOnLaterLocal ||= countVariableRefs(assignment.value, preceding.name) > 0;
+			continue;
+		}
+		if (countVariableRefs(assignment.value, preceding.name) > 0 || (!afterGuard && dependsOnLaterLocal)) break;
+
+		const initialized = { ...preceding, initializer: assignment.value };
+		// Keep the initializer on the guard's fallthrough path, at the assignment site.
+		if (afterGuard) {
+			statements.splice(index, 1);
+			statements.push(initialized);
+		} else {
+			statements[index] = initialized;
+		}
+		return true;
+	}
+	return false;
+}
+
+function mergeStringNormalization(statements: Stmt[], assignment: { name: string; value: Expr }): boolean {
+	let input = stringNormalizationArgument(assignment.value);
+	if (!input) return false;
+	for (let inner = stringNormalizationArgument(input); inner; inner = stringNormalizationArgument(input)) input = inner;
+	if (input.kind !== 'Identifier' || input.name !== assignment.name) return false;
+
+	for (let index = statements.length - 1; index >= 0; index--) {
+		const declaration = statements[index]!;
+		if (declaration.kind !== 'VarDecl') return false;
+		const initializer = declaration.initializer;
+		if (declaration.name === assignment.name) {
+			if (declaration.varType !== 'string' || !initializer) return false;
+			statements[index] = { ...declaration, initializer: substituteParams(assignment.value, new Map([[assignment.name, initializer]])) };
+			return true;
+		}
+		// Other declarations can keep their order if they cannot observe the old
+		// value or perform effects before the normalization used to run.
+		if (initializer && (countVariableRefs(initializer, assignment.name) > 0 || !isReadOnlyInitializer(initializer))) return false;
+	}
+	return false;
+}
+
+function stringNormalizationArgument(expr: Expr): Expr | undefined {
+	if (expr.kind !== 'Call' || expr.callee.kind !== 'Identifier') return undefined;
+	const name = expr.callee.name;
+	if (name === 'llToLower' || name === 'llToUpper') return expr.args.length === 1 ? expr.args[0] : undefined;
+	if (name === 'llStringTrim' && expr.args.length === 2 && integerLiteralNumber(expr.args[1]!) !== null) return expr.args[0];
+	return undefined;
+}
+
+function isReadOnlyInitializer(expr: Expr): boolean {
+	const input = stringNormalizationArgument(expr);
+	if (input) return isReadOnlyInitializer(input);
+	if (expr.kind === 'Call' && expr.callee.kind === 'Identifier' && expr.callee.name === 'llList2String'
+		&& expr.args.length === 2 && expr.args[0]?.kind === 'Identifier' && integerLiteralNumber(expr.args[1]!) !== null) return true;
+	return isSideEffectFreeExpr(expr, new Set(), new Set());
+}
+
+interface StringFacts {
+	normalized: boolean;
+	nonEmpty: boolean;
+}
+
+function recordStringFacts(stmt: Stmt, scope: TypeScope): void {
+	if (stmt.kind === 'IfStmt' && !stmt.else && isTerminalStmt(stmt.then)) {
+		const names = emptyStringGuardNames(stmt.condition);
+		if (names) {
+			const types = scope.view();
+			for (const name of names) {
+				if (scope.isLocal(name) && types.get(name) === 'string') {
+					scope.stringFacts.set(name, { normalized: scope.stringFacts.get(name)?.normalized ?? false, nonEmpty: true });
+				}
+			}
+		}
+		return;
+	}
+	const assignment = stmt.kind === 'ExprStmt' ? simpleIdentifierAssignment(stmt.expression) : null;
+	const name = stmt.kind === 'VarDecl' ? stmt.name : assignment?.name;
+	const value = stmt.kind === 'VarDecl' ? stmt.initializer : assignment?.value;
+	if (!name || !value || !scope.isLocal(name) || scope.view().get(name) !== 'string') return;
+	const copied = value.kind === 'Identifier' ? scope.stringFacts.get(value.name) : undefined;
+	if (copied) scope.stringFacts.set(name, copied);
+	else if (normalizedStringInput(value)) scope.stringFacts.set(name, { normalized: true, nonEmpty: false });
+}
+
+function emptyStringGuardNames(expr: Expr): string[] | null {
+	if (expr.kind === 'Paren') return emptyStringGuardNames(expr.expression);
+	if (expr.kind === 'Binary' && (expr.op === '||' || expr.op === '|')) {
+		const left = emptyStringGuardNames(expr.left);
+		const right = emptyStringGuardNames(expr.right);
+		return left && right ? [...left, ...right] : null;
+	}
+	const check = stringEmptyComparison(expr);
+	return check?.equal ? [check.name] : null;
+}
+
+function stringEmptyComparison(expr: Expr): { name: string; equal: boolean } | null {
+	if (expr.kind !== 'Binary' || (expr.op !== '==' && expr.op !== '!=')) return null;
+	const variable = isEmptyStringLiteral(expr.right) ? expr.left : isEmptyStringLiteral(expr.left) ? expr.right : undefined;
+	return variable?.kind === 'Identifier' ? { name: variable.name, equal: expr.op === '==' } : null;
+}
+
+function normalizedStringInput(expr: Expr): Expr | null {
+	if (expr.kind !== 'Call' || expr.callee.kind !== 'Identifier' || expr.callee.name !== 'llToLower' || expr.args.length !== 1) return null;
+	const trim = expr.args[0];
+	if (trim?.kind !== 'Call' || trim.callee.kind !== 'Identifier' || trim.callee.name !== 'llStringTrim' || trim.args.length !== 2) return null;
+	return integerLiteralNumber(trim.args[1]!) === 3 ? trim.args[0]! : null;
+}
+
+function cacheLoopListLength(loop: Extract<Stmt, { kind: 'ForStmt' | 'WhileStmt' }>, scope: TypeScope, env: Env): Stmt {
+	const condition = loop.condition;
+	if (condition?.kind !== 'Binary' || condition.op !== '<' || condition.left.kind !== 'Identifier') return loop;
+	const index = condition.left.name;
+	const length = condition.right;
+	const list = listLengthIdentifier(length);
+	const types = scope.view();
+	if (!list || types.get(list) !== 'list' || types.get(index) !== 'integer') return loop;
+	if (loop.kind === 'ForStmt' && loop.init) {
+		const assignment = simpleIdentifierAssignment(loop.init);
+		if (assignment?.name !== index || integerLiteralNumber(assignment.value) === null) return loop;
+	}
+	const written = collectWrittenNamesInStmt(loop);
+	if (written.has(list) || hasIncomingJump(loop.body, scope.jumpCounts)) return loop;
+	const usedNames = new Set([...types.keys(), ...written]);
+	let callsUserCode = false;
+	visitStmtCalls(loop, name => {
+		usedNames.add(name);
+		if (env.getFunction(name)) callsUserCode = true;
+	});
+	if (!scope.isLocal(list) && callsUserCode) return loop;
+	const name = uniqueGeneratedName(usedNames, 'loopLength');
+	const cached: Expr = { kind: 'Identifier', name, span: length.span };
+	return {
+		kind: 'BlockStmt',
+		span: loop.span,
+		statements: [
+			{ kind: 'VarDecl', varType: 'integer', name, initializer: length, span: length.span },
+			{ ...loop, condition: { ...condition, right: cached }, body: reuseLoopExitLength(loop.body, index, list, cached) },
+		],
+	};
+}
+
+function hasIncomingJump(body: Stmt, enclosingJumps: ReadonlyMap<string, number>): boolean {
+	if (!enclosingJumps.size || !stmtContainsLabel(body)) return false;
+	const bodyJumps = countJumpTargets(body);
+	let incoming = false;
+	const visit = (stmt: Stmt): void => {
+		if (stmt.kind === 'LabelStmt' && (enclosingJumps.get(stmt.name) ?? 0) > (bodyJumps.get(stmt.name) ?? 0)) {
+			incoming = true;
+		}
+		if (!incoming) visitChildStatements(stmt, visit);
+	};
+	visit(body);
+	return incoming;
+}
+
+function listLengthIdentifier(expr: Expr): string | null {
+	return expr.kind === 'Call' && expr.callee.kind === 'Identifier' && expr.callee.name === 'llGetListLength'
+		&& expr.args.length === 1 && expr.args[0]?.kind === 'Identifier' ? expr.args[0].name : null;
+}
+
+function reuseLoopExitLength(stmt: Stmt, index: string, list: string, cached: Expr): Stmt {
+	switch (stmt.kind) {
+		case 'BlockStmt':
+			return { ...stmt, statements: stmt.statements.map(child => reuseLoopExitLength(child, index, list, cached)) };
+		case 'IfStmt':
+			return { ...stmt, then: reuseLoopExitLength(stmt.then, index, list, cached), else: stmt.else && reuseLoopExitLength(stmt.else, index, list, cached) };
+		case 'ExprStmt': {
+			const expr = stmt.expression;
+			if (expr.kind !== 'Binary' || expr.op !== '=' || expr.left.kind !== 'Identifier' || expr.left.name !== index || listLengthIdentifier(expr.right) !== list) return stmt;
+			return { ...stmt, expression: { ...expr, right: cached } };
+		}
+		default:
+			return stmt;
+	}
 }
 
 function optimizeExpr(expr: Expr, opts: ResolvedOptimizeOptions, scope: TypeScope, functionReturnTypes: ReadonlyMap<string, SimpleType>, constantEnv: Env, context: { preserveStringProducer?: boolean; preserveListLiteralShape?: boolean } = {}): Expr {
@@ -284,8 +540,16 @@ function needsStringCastMaterialization(expr: Expr): boolean {
 }
 
 function optimizeCall(expr: Extract<Expr, { kind: 'Call' }>, opts: ResolvedOptimizeOptions, scope: TypeScope, functionReturnTypes: ReadonlyMap<string, SimpleType>, constantEnv: Env): Expr {
+	if (opts.constantFold && expr.callee.kind === 'Identifier') {
+		const folded = foldTemporaryListQuery(expr, scope);
+		if (folded) return folded;
+	}
 	const args = expr.args.map(arg => optimizeExpr(arg, opts, scope, functionReturnTypes, constantEnv));
 	if (expr.callee.kind !== 'Identifier') return { ...expr, callee: expr.callee, args };
+	if (opts.constantFold) {
+		const input = normalizedStringInput({ ...expr, args });
+		if (input?.kind === 'Identifier' && scope.stringFacts.get(input.name)?.normalized) return input;
+	}
 	if (expr.callee.name === 'llDumpList2String' && args.length === 2) {
 		const list = args[0]!;
 		const separator = args[1]!;
@@ -304,6 +568,26 @@ function optimizeCall(expr: Extract<Expr, { kind: 'Call' }>, opts: ResolvedOptim
 		return { ...expr, kind: 'ListLiteral', elements: [] };
 	}
 	return { ...expr, callee: expr.callee, args };
+}
+
+function foldTemporaryListQuery(expr: Extract<Expr, { kind: 'Call' }>, scope: TypeScope): Expr | null {
+	const callee = identifierName(expr.callee);
+	if (callee !== 'llGetListLength' && callee !== 'llList2String') return null;
+	const list = expr.args[0];
+	if (list?.kind !== 'ListLiteral') return null;
+	const types = scope.view();
+	if (!list.elements.every(element => {
+		if (element.kind === 'StringLiteral') return true;
+		if (element.kind === 'NumberLiteral') return parseNumberLiteral(element.raw) !== null;
+		if (element.kind !== 'Identifier' || !scope.isLocal(element.name)) return false;
+		const type = types.get(element.name);
+		return type !== undefined && type !== 'list' && type !== 'void' && type !== 'any';
+	})) return null;
+	if (callee === 'llGetListLength' && expr.args.length === 1) return numberLiteral(expr, list.elements.length);
+	if (callee !== 'llList2String' || expr.args.length !== 2) return null;
+	const index = integerLiteralNumber(expr.args[1]!);
+	const element = index === null ? undefined : list.elements.at(index);
+	return element?.kind === 'StringLiteral' || (element?.kind === 'Identifier' && types.get(element.name) === 'string') ? element : null;
 }
 
 function optimizeListCompoundAdd(expr: Expr, scope: TypeScope, functionReturnTypes: ReadonlyMap<string, SimpleType>): Expr {
@@ -1573,6 +1857,12 @@ function cleanupStmt(stmt: Stmt, pureFunctions: ReadonlySet<string>, noOpFunctio
 }
 
 function flattenRedundantBlocks(statements: Stmt[]): Stmt[] {
+	const [first, next] = statements;
+	if (first?.kind === 'BlockStmt') {
+		// A bare return has no variable references for the inner scope to capture.
+		if (statements.length === 1) return first.statements;
+		if (statements.length === 2 && next?.kind === 'ReturnStmt' && !next.expression) return [...first.statements, next];
+	}
 	const out: Stmt[] = [];
 	let changed = false;
 	for (const stmt of statements) {
@@ -1620,8 +1910,51 @@ function isTerminalStmt(stmt: Stmt): boolean {
 }
 
 function cleanupBody(stmt: Stmt, returnType?: Type | 'void'): Stmt {
-	const withoutLabels = removeUnreferencedLabels(stmt);
-	return returnType === undefined || returnType === 'void' ? dropTrailingBareReturn(withoutLabels) : withoutLabels;
+	if (returnType !== undefined && returnType !== 'void') return removeUnreferencedLabels(stmt);
+	return dropTrailingBareReturn(removeUnreferencedLabels(rewriteTailJumps(stmt, true, new Set())));
+}
+
+function rewriteTailJumps(stmt: Stmt, exitsOnFallthrough: boolean, exitLabels: ReadonlySet<string>): Stmt {
+	switch (stmt.kind) {
+		case 'JumpStmt': {
+			const name = jumpTargetName(stmt.target);
+			return name && exitLabels.has(name) ? { kind: 'ReturnStmt', span: stmt.span } : stmt;
+		}
+		case 'IfStmt':
+			return {
+				...stmt,
+				then: rewriteTailJumps(stmt.then, exitsOnFallthrough, exitLabels),
+				else: stmt.else && rewriteTailJumps(stmt.else, exitsOnFallthrough, exitLabels),
+			};
+		case 'ForStmt':
+		case 'WhileStmt':
+		case 'DoWhileStmt':
+			// A label at the end of a loop body still leads to the next loop check.
+			return { ...stmt, body: rewriteTailJumps(stmt.body, false, exitLabels) };
+		case 'BlockStmt': {
+			const labels = new Set(exitLabels);
+			for (const child of stmt.statements) {
+				if (child.kind === 'LabelStmt') labels.delete(child.name);
+			}
+			const exitsAfter: boolean[] = [];
+			let exits = exitsOnFallthrough;
+			for (let index = stmt.statements.length - 1; index >= 0; index--) {
+				const child = stmt.statements[index]!;
+				exitsAfter[index] = exits;
+				if (child.kind === 'LabelStmt') {
+					if (exits) labels.add(child.name);
+				} else if (child.kind !== 'EmptyStmt') {
+					exits = child.kind === 'ReturnStmt' && !child.expression;
+				}
+			}
+			return {
+				...stmt,
+				statements: stmt.statements.map((child, index) => rewriteTailJumps(child, exitsAfter[index]!, labels)),
+			};
+		}
+		default:
+			return stmt;
+	}
 }
 
 function dropTrailingBareReturn(stmt: Stmt): Stmt {
@@ -1649,7 +1982,7 @@ function removeImmediateJumpLabels(statements: Stmt[]): Stmt[] {
 
 function removeUnreferencedLabels(stmt: Stmt): Stmt {
 	const referenced = new Set<string>();
-	collectJumpTargets(stmt, referenced);
+	visitJumpTargets(stmt, name => referenced.add(name));
 	return removeUnreferencedLabelsInner(stmt, referenced);
 }
 
@@ -1680,39 +2013,18 @@ function removeUnreferencedLabelsInner(stmt: Stmt, referenced: ReadonlySet<strin
 	}
 }
 
-function collectJumpTargets(stmt: Stmt, out: Set<string>): void {
-	switch (stmt.kind) {
-		case 'JumpStmt': {
-			const name = jumpTargetName(stmt.target);
-			if (name) out.add(name);
-			return;
-		}
-		case 'IfStmt':
-			collectJumpTargets(stmt.then, out);
-			if (stmt.else) collectJumpTargets(stmt.else, out);
-			return;
-		case 'WhileStmt':
-			collectJumpTargets(stmt.body, out);
-			return;
-		case 'DoWhileStmt':
-			collectJumpTargets(stmt.body, out);
-			return;
-		case 'ForStmt':
-			collectJumpTargets(stmt.body, out);
-			return;
-		case 'BlockStmt':
-			for (const child of stmt.statements) collectJumpTargets(child, out);
-			return;
-		case 'EmptyStmt':
-		case 'ErrorStmt':
-		case 'ExprStmt':
-		case 'VarDecl':
-		case 'ReturnStmt':
-		case 'LabelStmt':
-		case 'StateChangeStmt':
-			return;
-		default:
-			AssertNever(stmt);
+function countJumpTargets(stmt: Stmt): Map<string, number> {
+	const counts = new Map<string, number>();
+	visitJumpTargets(stmt, name => counts.set(name, (counts.get(name) ?? 0) + 1));
+	return counts;
+}
+
+function visitJumpTargets(stmt: Stmt, visit: (name: string) => void): void {
+	if (stmt.kind === 'JumpStmt') {
+		const name = jumpTargetName(stmt.target);
+		if (name) visit(name);
+	} else {
+		visitChildStatements(stmt, child => visitJumpTargets(child, visit));
 	}
 }
 
@@ -1806,7 +2118,7 @@ function invalidateLocalValueFacts(facts: Map<string, LocalValueFact>, written: 
 function updateLocalValueFacts(stmt: Stmt, locals: ReadonlySet<string>, localTypes: ReadonlyMap<string, Type>, facts: Map<string, LocalValueFact>, pureFunctions: ReadonlySet<string>, noOpFunctions: ReadonlySet<string>): void {
 	if (stmt.kind === 'VarDecl') {
 		facts.delete(stmt.name);
-		if (locals.has(stmt.name) && stmt.initializer) addLocalValueFact(stmt.name, typedInlineValue(stmt.varType, stmt.initializer), locals, facts, pureFunctions, noOpFunctions);
+		if (locals.has(stmt.name) && stmt.initializer) addLocalValueFact(stmt.name, stmt.initializer, stmt.varType, locals, facts, pureFunctions, noOpFunctions);
 		return;
 	}
 	if (stmt.kind !== 'ExprStmt') return;
@@ -1814,10 +2126,13 @@ function updateLocalValueFacts(stmt: Stmt, locals: ReadonlySet<string>, localTyp
 	if (!assignment || !locals.has(assignment.name)) return;
 	facts.delete(assignment.name);
 	const type = localTypes.get(assignment.name);
-	if (type) addLocalValueFact(assignment.name, typedInlineValue(type, assignment.value), locals, facts, pureFunctions, noOpFunctions);
+	if (type) addLocalValueFact(assignment.name, assignment.value, type, locals, facts, pureFunctions, noOpFunctions);
 }
 
-function addLocalValueFact(name: string, expr: Expr, locals: ReadonlySet<string>, facts: Map<string, LocalValueFact>, pureFunctions: ReadonlySet<string>, noOpFunctions: ReadonlySet<string>): void {
+function addLocalValueFact(name: string, value: Expr, type: Type, locals: ReadonlySet<string>, facts: Map<string, LocalValueFact>, pureFunctions: ReadonlySet<string>, noOpFunctions: ReadonlySet<string>): void {
+	// This pass can substitute into several reads without eliminating the store.
+	if (containsRuntimeCast(value)) return;
+	const expr = typedInlineValue(type, value);
 	if (!isCheapLocalValueExpr(expr, locals, pureFunctions, noOpFunctions)) return;
 	const dependencies = new Set<string>();
 	let selfDependent = false;
@@ -1827,6 +2142,20 @@ function addLocalValueFact(name: string, expr: Expr, locals: ReadonlySet<string>
 	});
 	if (selfDependent) return;
 	facts.set(name, { expr, dependencies });
+}
+
+function containsRuntimeCast(expr: Expr): boolean {
+	switch (expr.kind) {
+		case 'Cast': return expr.argument.kind !== 'StringLiteral' && expr.argument.kind !== 'NumberLiteral';
+		case 'Binary': return containsRuntimeCast(expr.left) || containsRuntimeCast(expr.right);
+		case 'Unary': return containsRuntimeCast(expr.argument);
+		case 'Paren': return containsRuntimeCast(expr.expression);
+		case 'Member': return containsRuntimeCast(expr.object);
+		case 'Call': return containsRuntimeCast(expr.callee) || expr.args.some(containsRuntimeCast);
+		case 'ListLiteral':
+		case 'VectorLiteral': return expr.elements.some(containsRuntimeCast);
+		default: return false;
+	}
 }
 
 function isCheapLocalValueExpr(expr: Expr, locals: ReadonlySet<string>, pureFunctions: ReadonlySet<string>, noOpFunctions: ReadonlySet<string>): boolean {
@@ -2295,6 +2624,13 @@ function stmtContainsLabelOrJump(stmt: Stmt): boolean {
 	return found;
 }
 
+function stmtContainsLabel(stmt: Stmt): boolean {
+	if (stmt.kind === 'LabelStmt') return true;
+	let found = false;
+	visitChildStatements(stmt, child => { if (!found && stmtContainsLabel(child)) found = true; });
+	return found;
+}
+
 function inlineLocalDeclCandidate(statements: Stmt[], declarationIndex: number, declaration: Extract<Stmt, { kind: 'VarDecl' }>, mutatingFunctions: ReadonlySet<string>): Stmt[] | null {
 	const dependencies = new Set<string>();
 	visitVariableIdentifiers(declaration.initializer!, name => {
@@ -2302,9 +2638,13 @@ function inlineLocalDeclCandidate(statements: Stmt[], declarationIndex: number, 
 	});
 	const totalRefs = statements.slice(declarationIndex + 1).reduce((count, stmt) => count + countVariableRefsInStmt(stmt, declaration.name), 0);
 	if (totalRefs === 0) return null;
+	const hasRuntimeCast = containsRuntimeCast(declaration.initializer!);
+	if (hasRuntimeCast && totalRefs > 1) return null;
 
 	for (let index = declarationIndex + 1; index < statements.length; index++) {
 		const stmt = statements[index]!;
+		if (hasRuntimeCast && (stmt.kind === 'ForStmt' || stmt.kind === 'WhileStmt' || stmt.kind === 'DoWhileStmt')
+			&& countReplaceableDirectRefs(stmt, declaration.name)) return null;
 		let hasMutatingCall = false;
 		visitStmtCalls(stmt, name => {
 			if (mutatingFunctions.has(name)) hasMutatingCall = true;
@@ -3822,11 +4162,15 @@ function evalFunctionTypes(types: ReadonlyMap<string, SimpleType>): Map<string, 
 
 class TypeScope {
 	private readonly local = new Map<string, SimpleType>();
+	readonly stringFacts: Map<string, StringFacts>;
 
 	constructor(
 		private readonly parent?: TypeScope,
 		private readonly base: ReadonlyMap<string, SimpleType> = new Map(),
-	) { }
+		readonly jumpCounts: ReadonlyMap<string, number> = parent?.jumpCounts ?? new Map(),
+	) {
+		this.stringFacts = new Map(parent?.stringFacts);
+	}
 
 	child(): TypeScope {
 		return new TypeScope(this, this.base);
@@ -3834,6 +4178,11 @@ class TypeScope {
 
 	set(name: string, type: SimpleType): void {
 		this.local.set(name, type);
+		this.stringFacts.delete(name);
+	}
+
+	isLocal(name: string): boolean {
+		return this.local.has(name) || (this.parent?.isLocal(name) ?? false);
 	}
 
 	view(): Map<string, SimpleType> {

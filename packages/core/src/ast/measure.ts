@@ -72,6 +72,7 @@ export interface AstMeasureCallGraph {
 export interface AstMeasureResult {
 	monoMemoryLimit: number;
 	estimatedMonoUsedMemory: number;
+	estimatedMonoStartupFreeMemory: number;
 	estimatedMonoFreeMemory: number;
 	runtimeReserveBytes: number;
 	compactCharacters: number;
@@ -115,10 +116,11 @@ export function measureAst(script: Script, options: AstMeasureOptions = {}): Ast
 		runtimeReserve: 0,
 	};
 	cost.compiledBody = Math.max(0, compiledBodyFloor(counts, baseline) - sumCost(cost));
+	const estimatedMonoStartupFreeMemory = Math.max(0, monoMemoryLimit - sumCost(cost));
 	cost.runtimeReserve = runtimeReserveBytes;
 	const estimatedMonoUsedMemory = Math.min(monoMemoryLimit, sumCost(cost));
 	const notes = [
-		'Static AST estimate calibrated from local SL Mono probes; use SL measurements for release-critical memory margins.',
+		'The Mono estimate covers startup. Heap growth from events, notecards, and other runtime inputs requires live measurement.',
 	];
 	if (runtimeReserveBytes > 0) {
 		notes.push(
@@ -133,6 +135,7 @@ export function measureAst(script: Script, options: AstMeasureOptions = {}): Ast
 	return {
 		monoMemoryLimit,
 		estimatedMonoUsedMemory,
+		estimatedMonoStartupFreeMemory,
 		estimatedMonoFreeMemory: Math.max(0, monoMemoryLimit - estimatedMonoUsedMemory),
 		runtimeReserveBytes,
 		compactCharacters: emitScript(script, { compact: true }).length,

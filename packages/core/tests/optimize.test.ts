@@ -343,14 +343,13 @@ describe('optimizer plumbing', () => {
 
 	it('does not emit invalid chained casts when propagating locals', () => {
 		const result = optimizeScript(parseScriptFromText([
-			'integer isValidUUID(string s) {',
+			'integer roundTripsKey(string s) {',
 			'  key k = (key)s;',
-			'  return (k != NULL_KEY) && ((string)k == s);',
+			'  return (string)k == s;',
 			'}',
-			'default { state_entry() { llOwnerSay((string)isValidUUID(llGetScriptName())); } }',
+			'default { state_entry() { llOwnerSay((string)roundTripsKey(llGetScriptName())); } }',
 		].join('\n')), {
 			bitwiseBooleanOps: true,
-			builtinConstants: new Map([['NULL_KEY', { kind: 'value', type: 'key', value: '00000000-0000-0000-0000-000000000000' }]]),
 			builtinFunctionReturnTypes: new Map([['llGetScriptName', 'string']]),
 			dropDefaultInitializers: true,
 			dropNoOpCasts: true,
@@ -1093,6 +1092,7 @@ describe('optimizer plumbing', () => {
 			'  jump done;',
 			'  llOwnerSay("skip");',
 			'  @done;',
+			'  llOwnerSay("after");',
 			'} }',
 		].join('\n')), {
 			removeUnusedFunctions: true,
@@ -1283,7 +1283,8 @@ describe('optimizer plumbing', () => {
 		expect(result.code).toContain('llOwnerSay("2");');
 		expect(result.code).not.toContain('integer one=1;');
 		expect(result.code).not.toContain('longName');
-		expect(result.code).toContain('integer one;one=llGetUnixTime();');
+		expect(result.code).toContain('integer one=llGetUnixTime();');
+		expect(result.code).toContain('llOwnerSay((string)(one+one));');
 	});
 
 	it('can remove a multi-use pure-call local to reduce Mono local pressure', () => {
